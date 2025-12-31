@@ -1,0 +1,996 @@
+# app.py — Single-file: QR + Webcam Enroll + Face Match + Smile Liveness + Admin + Deletes
+# Deps (Windows):
+#   pip install flask qrcode pillow pillow-heif cryptography opencv-python face-recognition numpy
+# If dlib/face-recognition complain on Windows: install "Visual Studio Build Tools (C++)", then retry.
+# Run:
+#   set FLASK_SECRET=some-long-random
+#   set ADMIN_PASSWORD=teacher123
+#   python app.py
+
+import os
+import io
+import uuid
+import socket
+import sqlite3
+from datetime import datetime
+from typing import Optional
+
+import numpy as np
+import cv2
+import face_recognition
+import qrcode
+from PIL import Image
+
+try:
+    from pillow_heif import register_heif_opener  # HEIC/HEIF support
+    register_heif_opener()
+except Exception:
+    pass
+
+from flask import (
+    Flask, request, render_template_string, redirect, url_for, session, send_file
+)
+
+# -------------------------------
+# App & Config
+# -------------------------------
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET", "dev_change_me")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "teacher123")  # change in env for prod
+
+DB_PATH = "database/attendance.db"
+QR_DIR = "static/qr_codes"
+UPLOADS_DIR = "static/uploads"
+STUDENTS_DIR = "students"  # preview images (optional)
+LATE_CUTOFF_MINUTES = int(os.environ.get("LATE_CUTOFF_MINUTES", "10"))
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024  # 8MB uploads cap
+
+def ensure_dirs():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(QR_DIR, exist_ok=True)
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    os.makedirs(STUDENTS_DIR, exist_ok=True)
+
+ensure_dirs()
+
+# -------------------------------
+# DB Init / Helpers
+# -------------------------------
+def init_db():
+    """
+    Initialize DB and perform a gentle migration:
+    - ensure sessions table exists
+    - if sessions exists but lacks session_name column, add it
+    """
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            date TEXT
+        )
+    """)
+    # Migration: add session_name column if missing
+    cur.execute("PRAGMA table_info(sessions)")
+    cols = [r[1] for r in cur.fetchall()]
+    if "session_name" not in cols:
+        try:
+            cur.execute("ALTER TABLE sessions ADD COLUMN session_name TEXT DEFAULT ''")
+        except Exception:
+            # Some SQLite versions may not allow ALTER in the same way; ignore safely.
+            pass
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS attendance(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_name TEXT,
+            session_id TEXT,
+            status TEXT DEFAULT 'PRESENT',
+            timestamp TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS students(
+            student_name TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL,
+            enrolled_at TEXT
+        )
+    """)
+    con.commit()
+    con.close()
+
+init_db()
+
+def np_to_blob(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    np.save(buf, arr)
+    return buf.getvalue()
+
+def blob_to_np(b: bytes) -> np.ndarray:
+    return np.load(io.BytesIO(b), allow_pickle=False)
+
+def save_embedding_db(student_name: str, enc: np.ndarray) -> None:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("""
+        INSERT INTO students(student_name, embedding, enrolled_at)
+        VALUES (?,?,?)
+        ON CONFLICT(student_name) DO UPDATE SET
+          embedding=excluded.embedding,
+          enrolled_at=excluded.enrolled_at
+    """, (
+        student_name,
+        sqlite3.Binary(np_to_blob(enc)),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    con.commit()
+    con.close()
+
+def load_embedding_db(student_name: str) -> Optional[np.ndarray]:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT embedding FROM students WHERE student_name=?", (student_name,))
+    row = cur.fetchone()
+    con.close()
+    if not row:
+        return None
+    return blob_to_np(row[0])
+
+def delete_embedding_db(student_name: str) -> None:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("DELETE FROM students WHERE student_name=?", (student_name,))
+    con.commit()
+    con.close()
+
+def save_attendance(name: str, session_id: str, status: str = "PRESENT") -> None:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute(
+        "INSERT INTO attendance(student_name, session_id, status, timestamp) VALUES(?,?,?,?)",
+        (name, session_id, status, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    con.commit()
+    con.close()
+
+# -------------------------------
+# Admin helpers
+# -------------------------------
+def is_admin() -> bool:
+    return bool(session.get("admin_logged"))
+
+def require_admin():
+    if not is_admin():
+        return redirect(url_for("admin_login", next=request.path))
+
+def admin_badge_html() -> str:
+    return ("""<span class="ml-2 inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700">
+        Admin</span>""" if is_admin() else "")
+
+# -------------------------------
+# Utilities (STRICT image pipeline)
+# -------------------------------
+def get_local_ip() -> str:
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip.startswith("127."):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                ip = s.getsockname()[0]
+            finally:
+                s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+def sanitize_to_jpg(src_path: str) -> str:
+    with Image.open(src_path) as im:
+        im = im.convert("RGB")
+        base, _ = os.path.splitext(src_path)
+        dst = base + ".jpg"
+        im.save(dst, "JPEG", quality=92, optimize=True)
+    return dst
+
+def ensure_rgb8_c_contig(arr: np.ndarray) -> np.ndarray:
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, :3]
+    arr = np.asarray(arr, dtype=np.uint8, order="C")
+    return np.ascontiguousarray(arr)
+
+def load_rgb8_from_path_strict(path: str) -> np.ndarray:
+    """
+    Open with PIL, force RGB, return a C-contiguous uint8 RGB array (no OpenCV re-encode).
+    """
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        rgb = np.asarray(im, dtype=np.uint8)
+    return np.ascontiguousarray(rgb)
+
+def face_encoding_safe(img_rgb: np.ndarray):
+    """
+    Safer wrapper: validates array and reports dtype/shape on failure.
+    """
+    try:
+        safe = ensure_rgb8_c_contig(img_rgb)
+        if safe.dtype != np.uint8 or safe.ndim != 3 or safe.shape[2] != 3:
+            return None, f"bad-array (dtype={safe.dtype}, shape={safe.shape})"
+        encs = face_recognition.face_encodings(safe)
+        if not encs:
+            return None, f"no-encodings (dtype={safe.dtype}, shape={safe.shape})"
+        return encs[0], f"ok (dtype={safe.dtype}, shape={safe.shape})"
+    except Exception as e:
+        return None, f"exception: {type(e).__name__}: {e}"
+
+def mouth_open_score(rgb_img: np.ndarray) -> Optional[float]:
+    try:
+        faces = face_recognition.face_locations(rgb_img, model="hog")
+        if not faces:
+            return None
+        top, right, bottom, left = faces[0]
+        face_h = max(1, bottom - top)
+        landmarks = face_recognition.face_landmarks(rgb_img)
+        if not landmarks:
+            return None
+        lm = landmarks[0]
+        if "top_lip" not in lm or "bottom_lip" not in lm:
+            return None
+        top_mean_y = np.mean([p[1] for p in lm["top_lip"]])
+        bot_mean_y = np.mean([p[1] for p in lm["bottom_lip"]])
+        gap = bot_mean_y - top_mean_y
+        return float(gap) / float(face_h)
+    except Exception:
+        return None
+
+# -------------------------------
+# Inline Templates (Tailwind UI)
+# -------------------------------
+BASE_HEAD = """
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>{{ title }}</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head><body class="bg-gray-50 min-h-screen">
+<header class="bg-indigo-600 text-white px-6 py-4 shadow">
+  <div class="max-w-6xl mx-auto flex items-center justify-between">
+    <h1 class="font-bold text-xl">📋 Attendance System {{ admin_badge|safe }}</h1>
+    <nav class="space-x-2 text-sm">
+      <a class="hover:underline px-2" href="/">Home</a>
+      <a class="hover:underline px-2" href="/sessions">Sessions</a>
+      <a class="hover:underline px-2" href="/enroll">Enroll</a>
+      <a class="hover:underline px-2" href="/mark_attendance">Mark</a>
+      {% if is_admin %}
+        <a class="bg-white/10 hover:bg-white/20 px-3 py-1 rounded" href="/admin/logout">Logout</a>
+        <a class="hover:underline px-2" href="/admin/students">Manage Students</a>
+        <a class="hover:underline px-2" href="/sessions_admin">Manage Sessions</a>
+      {% else %}
+        <a class="bg-white text-indigo-700 hover:bg-indigo-100 px-3 py-1 rounded" href="/admin/login">Admin Login</a>
+      {% endif %}
+    </nav>
+  </div>
+</header>
+<main class="max-w-6xl mx-auto p-6">
+"""
+
+BASE_FOOT = """
+</main>
+<footer class="text-center text-xs text-gray-500 py-6">
+  &copy; 2025 Attendance Tracker • Flask Demo
+</footer>
+</body></html>
+"""
+
+INDEX_HTML = BASE_HEAD + """
+<div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
+  <a href="/generate_session_qr" class="bg-indigo-600 hover:bg-indigo-700 text-white py-6 px-6 rounded-2xl shadow text-center text-lg">📷 Generate Session QR</a>
+  <a href="/mark_attendance" class="bg-green-600 hover:bg-green-700 text-white py-6 px-6 rounded-2xl shadow text-center text-lg">🙋 Mark (Manual)</a>
+  <a href="/sessions" class="bg-blue-600 hover:bg-blue-700 text-white py-6 px-6 rounded-2xl shadow text-center text-lg">📊 View Sessions</a>
+  <a href="/enroll" class="bg-amber-600 hover:bg-amber-700 text-white py-6 px-6 rounded-2xl shadow text-center text-lg">🧑‍🏫 Enroll (Admin)</a>
+</div>
+<div class="mt-6 bg-white rounded-2xl shadow p-5">
+  <h3 class="font-semibold text-gray-800 mb-2">Tips</h3>
+  <ul class="list-disc list-inside text-sm text-gray-600">
+    <li>Teacher & students on the <b>same Wi-Fi</b>.</li>
+    <li>On iPhone, camera requires <b>HTTPS</b> (self-signed is fine) → tap <i>Proceed</i> once.</li>
+    <li>Use bright, frontal lighting for face capture.</li>
+  </ul>
+</div>
+""" + BASE_FOOT
+
+SESSIONS_HTML = BASE_HEAD + """
+<h2 class="text-2xl font-bold text-indigo-600 mb-4 text-center">📊 Session History</h2>
+{% if sessions %}
+<div class="bg-white rounded-2xl shadow overflow-x-auto">
+  <table class="w-full">
+    <thead class="bg-indigo-600 text-white">
+      <tr>
+        <th class="p-3 text-left">#</th>
+        <th class="p-3 text-left">Session Code</th>
+        <th class="p-3 text-left">Date & Time</th>
+        <th class="p-3 text-left">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sessions %}
+      <tr class="border-b hover:bg-gray-50">
+        <td class="p-3">{{ s[0] }}</td>
+        <td class="p-3 font-mono">{{ s[1] }}</td>
+        <td class="p-3">{{ s[2] }}</td>
+        <td class="p-3 flex items-center gap-2">
+          <a class="bg-indigo-500 hover:bg-indigo-700 text-white py-1 px-3 rounded" href="/mark_attendance?session={{ s[1] }}">🎥 Open</a>
+          {% if is_admin %}
+          <form method="POST" action="/sessions/{{ s[0] }}/delete" onsubmit="return confirm('Delete this session and its attendance?');">
+            <button class="bg-rose-600 hover:bg-rose-700 text-white py-1 px-3 rounded">🗑 Delete</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if is_admin %}
+<form method="POST" action="/sessions/delete_all" class="mt-4" onsubmit="return confirm('Delete ALL sessions and ALL attendance?');">
+  <button class="bg-rose-700 hover:bg-rose-800 text-white px-4 py-2 rounded-lg">🧨 Delete All</button>
+</form>
+{% endif %}
+{% else %}
+<p class="text-center text-gray-500">No sessions yet.</p>
+{% endif %}
+""" + BASE_FOOT
+
+ENROLL_HTML = BASE_HEAD + """
+<h2 class="text-2xl font-bold text-indigo-600 mb-6 text-center">🧑‍🎓 Enroll Face (Webcam)</h2>
+<div class="max-w-md mx-auto bg-white rounded-2xl shadow p-6 text-center">
+  <div class="mb-3 text-left">
+    <label class="block text-sm font-medium text-gray-700 mb-1">Student Name / Roll</label>
+    <input id="studentName" class="w-full border rounded-lg px-3 py-2" placeholder="e.g., 1RV23CS001 or Ashwith" />
+  </div>
+
+  <video id="camera" autoplay playsinline class="rounded-xl bg-black w-full h-64 mb-4"></video>
+
+  <div class="flex gap-3 justify-center mb-2">
+    <button id="capture" disabled class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded shadow">📸 Capture & Enroll</button>
+  </div>
+
+  <form id="uploadForm" action="/enroll_upload" method="POST" enctype="multipart/form-data" class="hidden">
+    <input type="hidden" name="student_name" id="studentNameHidden">
+    <input type="file" id="photo" name="photo">
+  </form>
+
+  <p class="text-gray-500 text-xs mt-4">
+    Tips: face centered, good front light. If camera is black, use <b>HTTPS</b> and allow permission.
+  </p>
+</div>
+
+<script>
+const video = document.getElementById('camera');
+
+let streamReady = false;
+navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } })
+  .then(stream => {
+    video.srcObject = stream;
+    video.onloadedmetadata = () => {
+      streamReady = true;
+      const capBtn = document.getElementById('capture');
+      if (capBtn) capBtn.disabled = false;
+    };
+  })
+  .catch(err => alert("Camera error: " + err.name + " – " + err.message));
+
+function capture(cb){
+  if (!streamReady || !video.videoWidth || !video.videoHeight) {
+    alert("Camera not ready yet. Wait 1–2 seconds and try again.");
+    return;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  canvas.toBlob(cb, 'image/jpeg', 0.95);
+}
+
+document.getElementById('capture').addEventListener('click', () => {
+  const name = (document.getElementById('studentName').value || "").trim();
+  if(!name){ alert("Enter your name/roll first."); return; }
+  capture(b => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([b], "enroll.jpg", {type:"image/jpeg"}));
+    document.getElementById('photo').files = dt.files;
+    document.getElementById('studentNameHidden').value = name;
+    document.getElementById('uploadForm').submit();
+  });
+});
+</script>
+""" + BASE_FOOT
+
+MARK_HTML = BASE_HEAD + """
+<h2 class="text-2xl font-bold text-indigo-600 mb-6 text-center">📸 Mark Attendance + Liveness</h2>
+<div class="max-w-md mx-auto bg-white rounded-2xl shadow p-6 text-center">
+
+  <div class="mb-3 text-left">
+    <label class="block text-sm font-medium text-gray-700 mb-1">Student Name / Roll</label>
+    <input id="studentName" class="w-full border rounded-lg px-3 py-2" placeholder="e.g., 1RV23CS001" />
+  </div>
+
+  <ol class="text-left list-decimal list-inside text-sm text-gray-700 mb-4">
+    <li>Step 1: Look straight with a neutral face and tap <b>Capture #1</b>.</li>
+    <li>Step 2: Give a <b>big smile</b> and tap <b>Capture #2</b>.</li>
+  </ol>
+
+  <video id="camera" autoplay playsinline class="rounded-xl bg-black w-full h-64 mb-4"></video>
+
+  <div class="flex gap-3 justify-center mb-2">
+    <button id="cap1" disabled class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded shadow">📸 Capture #1</button>
+    <button id="cap2" class="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded shadow" disabled>😄 Capture #2 (smile)</button>
+  </div>
+  <button id="submitBtn" class="bg-green-600 hover:bg-green-700 text-white px-5 py-2 rounded-lg shadow" disabled>✅ Submit</button>
+
+  <form id="uploadForm" action="/upload_liveness" method="POST" enctype="multipart/form-data" class="hidden">
+    <input type="hidden" name="session_id" value="{{ session_id }}">
+    <input type="hidden" name="student_name" id="studentNameHidden">
+    <input type="file" id="photo1" name="photo1">
+    <input type="file" id="photo2" name="photo2">
+  </form>
+
+  <p class="text-gray-500 text-xs mt-4">
+    If camera stays black, allow camera permission or open the <b>HTTPS</b> link again and tap <i>Proceed</i>.
+  </p>
+</div>
+
+<script>
+const video = document.getElementById('camera');
+const cap1 = document.getElementById('cap1');
+const cap2 = document.getElementById('cap2');
+const submitBtn = document.getElementById('submitBtn');
+
+let blob1 = null, blob2 = null;
+let streamReady = false;
+
+navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } })
+  .then(stream => {
+    video.srcObject = stream;
+    video.onloadedmetadata = () => {
+      streamReady = true;
+      if (cap1) cap1.disabled = false;
+    };
+  })
+  .catch(err => {
+    alert("❌ Camera error: " + err.name + " – " + err.message +
+          "\\n\\nFixes:\\n• Use HTTPS link (Safari requires it)\\n" +
+          "• Allow camera permission in browser\\n" +
+          "• Ensure phone & laptop are on the same Wi-Fi");
+  });
+
+function capture(cb){
+  if (!streamReady || !video.videoWidth || !video.videoHeight) {
+    alert("Camera not ready yet. Wait 1–2 seconds and try again.");
+    return;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  canvas.toBlob(cb, 'image/jpeg', 0.95);
+}
+
+cap1.addEventListener('click', () => {
+  capture(b => {
+    blob1 = b;
+    cap2.disabled = false;
+    cap1.textContent = "✅ Captured #1";
+  });
+});
+
+cap2.addEventListener('click', () => {
+  capture(b => {
+    blob2 = b;
+    submitBtn.disabled = false;
+    cap2.textContent = "✅ Captured #2";
+  });
+});
+
+submitBtn.addEventListener('click', () => {
+  const name = (document.getElementById('studentName').value || "").trim();
+  if(!name){ alert("Enter your name/roll first."); return; }
+  if(!blob1 || !blob2){ alert("Capture both photos first."); return; }
+  const dt1 = new DataTransfer(); dt1.items.add(new File([blob1], "cap1.jpg", {type:"image/jpeg"}));
+  const dt2 = new DataTransfer(); dt2.items.add(new File([blob2], "cap2.jpg", {type:"image/jpeg"}));
+  document.getElementById('photo1').files = dt1.files;
+  document.getElementById('photo2').files = dt2.files;
+  document.getElementById('studentNameHidden').value = name;
+  document.getElementById('uploadForm').submit();
+});
+</script>
+""" + BASE_FOOT
+
+ADMIN_LOGIN_HTML = BASE_HEAD + """
+<div class="max-w-md mx-auto bg-white rounded-2xl shadow p-6">
+  <h2 class="text-xl font-semibold text-indigo-700 mb-4">🔐 Admin Login</h2>
+  <form method="POST" class="space-y-4">
+    <div>
+      <label class="block text-sm font-medium text-gray-700 mb-1">Password</label>
+      <input type="password" name="password" class="w-full border rounded-lg px-3 py-2" placeholder="Enter admin password" required>
+    </div>
+    <button class="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2 rounded-lg">Login</button>
+  </form>
+  <p class="text-xs text-gray-500 mt-3">Hint (dev): set <code>ADMIN_PASSWORD</code> env var.</p>
+</div>
+""" + BASE_FOOT
+
+# -------------------------------
+# Routes
+# -------------------------------
+@app.route("/")
+def home():
+    return render_template_string(
+        INDEX_HTML, title="Attendance System",
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        if (request.form.get("password") or "") == ADMIN_PASSWORD:
+            session["admin_logged"] = True
+            nxt = request.args.get("next") or url_for("home")
+            return redirect(nxt)
+    return render_template_string(
+        ADMIN_LOGIN_HTML, title="Admin Login",
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+
+@app.route("/admin/logout")
+def admin_logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+@app.route("/generate_session_qr", methods=["GET", "POST"])
+def generate_session_qr():
+    """
+    Now supports optional session_name via POST form input.
+    Keeps original behaviour but stores session_name in DB.
+    """
+    if request.method == "POST":
+        session_name = (request.form.get("session_name") or "").strip()
+    else:
+        session_name = ""
+
+    session_id = str(uuid.uuid4())[:8]
+    local_ip = get_local_ip()
+    # For LAN phone testing, iPhone Safari requires HTTPS when not localhost
+    session_url = f"https://{local_ip}:5000/mark_attendance?session={session_id}"
+
+    qr_path = os.path.join(QR_DIR, f"session_{session_id}.png")
+    qrcode.make(session_url).save(qr_path)
+
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("INSERT INTO sessions(session_id, date, session_name) VALUES(?,?,?)",
+                (session_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_name))
+    con.commit()
+    con.close()
+
+    page = BASE_HEAD + f"""
+    <h2 class="text-2xl font-bold text-indigo-600 mb-4">✅ Session QR Generated</h2>
+    <div class="bg-white rounded-2xl shadow p-6 text-center">
+      <p class="mb-2"><b>Session Code:</b> {session_id}</p>
+      <p class="text-sm text-gray-600 mb-4">All students must be on the <b>same Wi-Fi</b> as the teacher.</p>
+      <img src="/{qr_path}" width="260" class="inline-block border border-gray-200 rounded"/><br/><br/>
+      <p class="text-xs text-gray-500">QR opens: <code>{session_url}</code></p>
+      <p class="text-xs text-gray-500">Session Name: <b>{session_name or '(none)'}</b></p>
+      <a href="/" class="inline-block mt-4 bg-gray-700 hover:bg-gray-900 text-white px-4 py-2 rounded">⬅ Back to Home</a>
+    </div>
+    """ + BASE_FOOT
+    return render_template_string(
+        page, title="Session QR",
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+
+@app.route("/mark_attendance")
+def mark_attendance():
+    session_id = request.args.get("session")
+    if not session_id:
+        session_id = str(uuid.uuid4())[:8]
+        con = sqlite3.connect(DB_PATH)
+        cur = con.cursor()
+        cur.execute("INSERT INTO sessions(session_id, date) VALUES(?,?)",
+                    (session_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        con.commit()
+        con.close()
+    return render_template_string(
+        MARK_HTML, title="Mark Attendance", session_id=session_id,
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+
+@app.route("/upload_liveness", methods=["POST"])
+def upload_liveness():
+    session_id = request.form.get("session_id") or "unknown"
+    name = (request.form.get("student_name") or "").strip()
+    f1 = request.files.get("photo1")
+    f2 = request.files.get("photo2")
+    if not name or not f1 or not f2:
+        return "<h2>❌ Name + both photos are required</h2><a href='/'>Back</a>"
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # Save raw uploads (no ext), then sanitize to clean JPGs
+    raw1 = os.path.join(UPLOADS_DIR, f"{ts}_1_raw")
+    raw2 = os.path.join(UPLOADS_DIR, f"{ts}_2_raw")
+    f1.save(raw1)
+    f2.save(raw2)
+
+    jpg1 = sanitize_to_jpg(raw1)
+    jpg2 = sanitize_to_jpg(raw2)
+    if os.path.exists(raw1):
+        os.remove(raw1)
+    if os.path.exists(raw2):
+        os.remove(raw2)
+
+    try:
+        rgb1 = load_rgb8_from_path_strict(jpg1)
+        rgb2 = load_rgb8_from_path_strict(jpg2)
+    except Exception as e:
+        return f"<h2>❌ Could not read uploaded photos strictly: {e}</h2><a href='/'>Back</a>"
+
+    # Load enrolled embedding for this student
+    ref_enc = load_embedding_db(name)
+    if ref_enc is None:
+        return (
+            f"<h2>⚠ No enrollment found for <code>{name}</code>.</h2>"
+            f"<p>Please enroll first: <a class='text-indigo-600 underline' href='/enroll'>/enroll</a></p>"
+        )
+    ref_dbg = "embedding: ok"
+
+    # Encodings
+    enc1, dbg1 = face_encoding_safe(rgb1)
+    enc2, dbg2 = face_encoding_safe(rgb2)
+    if enc1 is None or enc2 is None:
+        return (
+            "<h2>❌ Couldn’t detect a face in one/both photos.</h2>"
+            "<p>Tips: bright frontal lighting, face fully in frame, avoid heavy backlight.</p>"
+            f"<p>photo1: {dbg1}</p><p>photo2: {dbg2}</p><a href='/'>Back</a>"
+        )
+
+    # Same-person & match to reference
+    same_person = face_recognition.compare_faces([enc1], enc2, tolerance=0.50)[0]
+    match_ref_1 = face_recognition.compare_faces([ref_enc], enc1, tolerance=0.60)[0]
+    match_ref_2 = face_recognition.compare_faces([ref_enc], enc2, tolerance=0.60)[0]
+
+    # Liveness via mouth change (smile)
+    s1 = mouth_open_score(rgb1)
+    s2 = mouth_open_score(rgb2)
+    liveness_ok = (s1 is not None and s2 is not None and (s2 - s1) >= 0.06)
+
+    # Late/Present logic (based on session start time)
+    status = "PRESENT"
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT date FROM sessions WHERE session_id=?", (session_id,))
+    row = cur.fetchone()
+    con.close()
+    if row:
+        start = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+        if (datetime.now() - start).total_seconds() > LATE_CUTOFF_MINUTES * 60:
+            status = "LATE"
+
+    dist_to_ref = float(face_recognition.face_distance([ref_enc], enc2)[0])
+
+    if same_person and match_ref_1 and match_ref_2 and liveness_ok:
+        save_attendance(name, session_id, status)
+        return f"<h2>✅ Attendance marked for {name} ({status})</h2><p>dist={dist_to_ref:.2f}</p><a href='/'>Back</a>"
+    else:
+        reasons = []
+        if not same_person:
+            reasons.append("photos not same person")
+        if not (match_ref_1 and match_ref_2):
+            reasons.append("does not match enrolled face")
+        if not liveness_ok:
+            reasons.append("no smile/lip movement")
+        why = " | ".join(reasons) or "unknown"
+        return (
+            f"<h2>❌ Verification failed for {name}</h2>"
+            f"<p>{why}</p>"
+            f"<p>p1:{dbg1}</p><p>p2:{dbg2}</p><p>ref:{ref_dbg}</p>"
+            f"<a href='/'>Back</a>"
+        )
+
+@app.route("/sessions")
+def sessions():
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    # now include session_name if available
+    cur.execute("SELECT id, session_id, date, session_name FROM sessions ORDER BY id DESC")
+    rows = cur.fetchall()
+    con.close()
+    page = render_template_string(
+        SESSIONS_HTML, title="Sessions", sessions=rows,
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+    return page
+
+# Delete single session (+ its attendance) — Admin only
+@app.post("/sessions/<int:row_id>/delete")
+def delete_session(row_id):
+    guard = require_admin()
+    if guard:
+        return guard
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT session_id FROM sessions WHERE id=?", (row_id,))
+    row = cur.fetchone()
+    if row:
+        sess_code = row[0]
+        cur.execute("DELETE FROM attendance WHERE session_id=?", (sess_code,))
+        cur.execute("DELETE FROM sessions WHERE id=?", (row_id,))
+        con.commit()
+    con.close()
+    return redirect(url_for("sessions"))
+
+# Delete all sessions — Admin only
+@app.post("/sessions/delete_all")
+def delete_all_sessions():
+    guard = require_admin()
+    if guard:
+        return guard
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("DELETE FROM attendance")
+    cur.execute("DELETE FROM sessions")
+    con.commit()
+    con.close()
+    return redirect(url_for("sessions"))
+
+# Enroll (Admin only)
+@app.route("/enroll")
+def enroll():
+    guard = require_admin()
+    if guard:
+        return guard
+    return render_template_string(
+        ENROLL_HTML, title="Enroll Face",
+        is_admin=is_admin(), admin_badge=admin_badge_html()
+    )
+
+@app.route("/enroll_upload", methods=["POST"])
+def enroll_upload():
+    guard = require_admin()
+    if guard:
+        return guard
+    name = (request.form.get("student_name") or "").strip()
+    f = request.files.get("photo")
+    if not name or not f:
+        return "<h2>❌ Name and a webcam photo are required</h2><a href='/enroll'>Back</a>"
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    raw = os.path.join(UPLOADS_DIR, f"{ts}_enroll_raw")
+    f.save(raw)
+    jpg = sanitize_to_jpg(raw)
+    if os.path.exists(raw):
+        os.remove(raw)
+
+    try:
+        rgb = load_rgb8_from_path_strict(jpg)
+    except Exception as e:
+        return f"<h2>❌ Could not read captured photo strictly: {e}</h2><a href='/enroll'>Back</a>"
+
+    enc, dbg = face_encoding_safe(rgb)
+    if enc is None:
+        return (
+            "<h2>❌ No clear face detected.</h2>"
+            "<p>Tips: bright frontal lighting, face fully in frame.</p>"
+            f"<p>debug: {dbg}</p><a href='/enroll'>Back</a>"
+        )
+
+    # Save embedding + a small preview (optional)
+    save_embedding_db(name, enc)
+    prev_path = os.path.join(STUDENTS_DIR, f"{uuid.uuid4().hex}_{name}.jpg")
+    Image.fromarray(rgb).save(prev_path, "JPEG", quality=88)
+
+    return (
+        f"<h2>✅ Enrolled <b>{name}</b></h2>"
+        f"<p>Now go to <a class='text-indigo-600 underline' href='/mark_attendance'>Mark Attendance</a>.</p>"
+        f"<p class='text-xs text-gray-500 mt-2'>Preview saved at <code>{prev_path}</code></p>"
+    )
+
+# -------------------------------
+# NEW: Admin - List & Delete enrolled students
+# -------------------------------
+@app.route("/admin/students")
+def admin_students():
+    guard = require_admin()
+    if guard:
+        return guard
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT student_name, enrolled_at FROM students ORDER BY enrolled_at DESC")
+    rows = cur.fetchall()
+    con.close()
+
+    rows_html = ""
+    for r in rows:
+        name = r[0]
+        at = r[1]
+        rows_html += f"""
+          <tr class="border-b">
+            <td class="p-3">{name}</td>
+            <td class="p-3">{at}</td>
+            <td class="p-3">
+              <form method="POST" action="/admin/students/delete" onsubmit="return confirm('Delete {name}?');">
+                <input type="hidden" name="name" value="{name}">
+                <button class="bg-rose-600 hover:bg-rose-700 text-white py-1 px-3 rounded">Delete</button>
+              </form>
+            </td>
+          </tr>
+        """
+
+    page = BASE_HEAD + f"""
+    <h2 class="text-2xl font-bold text-indigo-600 mb-4">Enrolled Students</h2>
+    <div class="bg-white rounded-2xl shadow overflow-x-auto">
+      <table class="w-full">
+        <thead class="bg-indigo-100">
+          <tr>
+            <th class="p-3 text-left">Student Name</th>
+            <th class="p-3 text-left">Enrolled At</th>
+            <th class="p-3 text-left">Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows_html if rows_html else '<tr><td class="p-3 text-gray-500" colspan="3">No enrolled students yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+    <div class="mt-4">
+      <a class="bg-gray-700 hover:bg-gray-900 text-white px-4 py-2 rounded" href="/">⬅ Back</a>
+    </div>
+    """ + BASE_FOOT
+
+    return render_template_string(page, title="Manage Students", is_admin=is_admin(), admin_badge=admin_badge_html())
+
+@app.route("/admin/students/delete", methods=["POST"])
+def admin_students_delete():
+    guard = require_admin()
+    if guard:
+        return guard
+    name = (request.form.get("name") or "").strip()
+    if name:
+        # delete db embedding and optionally preview files
+        delete_embedding_db(name)
+        # remove any preview files with name in filename
+        for fn in os.listdir(STUDENTS_DIR):
+            if name in fn:
+                try:
+                    os.remove(os.path.join(STUDENTS_DIR, fn))
+                except Exception:
+                    pass
+    return redirect(url_for("admin_students"))
+
+# -------------------------------
+# NEW: Admin - Manage Sessions (create + delete)
+# -------------------------------
+@app.route("/sessions_admin", methods=["GET", "POST"])
+def sessions_admin():
+    guard = require_admin()
+    if guard:
+        return guard
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    if request.method == "POST":
+        # create session with optional name
+        sname = (request.form.get("session_name") or "").strip()
+        sid = str(uuid.uuid4())[:8]
+        cur.execute("INSERT INTO sessions(session_id, date, session_name) VALUES(?,?,?)",
+                    (sid, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), sname))
+        con.commit()
+
+    cur.execute("SELECT id, session_id, date, session_name FROM sessions ORDER BY id DESC")
+    rows = cur.fetchall()
+    con.close()
+
+    rows_html = ""
+    for r in rows:
+        id_, code, dt, sname = r
+        rows_html += f"""
+          <tr class="border-b hover:bg-gray-50">
+            <td class="p-3">{id_}</td>
+            <td class="p-3 font-mono">{code}</td>
+            <td class="p-3">{dt}</td>
+            <td class="p-3">{sname or ''}</td>
+            <td class="p-3">
+              <form method="POST" action="/sessions_admin/{id_}/delete" onsubmit="return confirm('Delete this session and its attendance?');">
+                <button class="bg-rose-600 hover:bg-rose-700 text-white py-1 px-3 rounded">Delete</button>
+              </form>
+            </td>
+          </tr>
+        """
+
+    page = BASE_HEAD + f"""
+    <h2 class="text-2xl font-bold text-indigo-600 mb-4">Manage Sessions</h2>
+
+    <div class="bg-white rounded-2xl shadow p-4 mb-4">
+      <form method="POST" class="flex gap-2">
+        <input name="session_name" placeholder="Session / Class name (optional)" class="flex-1 border rounded px-3 py-2" />
+        <button class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded">Create</button>
+      </form>
+    </div>
+
+    <div class="bg-white rounded-2xl shadow overflow-x-auto">
+      <table class="w-full">
+        <thead class="bg-indigo-100">
+          <tr><th class="p-3">#</th><th class="p-3">Code</th><th class="p-3">Date</th><th class="p-3">Session Name</th><th class="p-3">Action</th></tr>
+        </thead>
+        <tbody>
+          {rows_html if rows_html else '<tr><td class="p-3 text-gray-500" colspan="5">No sessions yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="mt-4">
+      <a class="bg-gray-700 hover:bg-gray-900 text-white px-4 py-2 rounded" href="/">⬅ Back</a>
+    </div>
+    """ + BASE_FOOT
+
+    return render_template_string(page, title="Manage Sessions", is_admin=is_admin(), admin_badge=admin_badge_html())
+
+@app.post("/sessions_admin/<int:row_id>/delete")
+def sessions_admin_delete(row_id):
+    guard = require_admin()
+    if guard:
+        return guard
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT session_id FROM sessions WHERE id=?", (row_id,))
+    row = cur.fetchone()
+    if row:
+        sess_code = row[0]
+        cur.execute("DELETE FROM attendance WHERE session_id=?", (sess_code,))
+        cur.execute("DELETE FROM sessions WHERE id=?", (row_id,))
+        con.commit()
+    con.close()
+    return redirect(url_for("sessions_admin"))
+
+# -------------------------------
+# The rest of your original endpoints remain unchanged.
+# (I kept your original detect / liveness / verification logic intact.)
+# -------------------------------
+
+# (Everything below is identical to your earlier file's implementation
+#  — including upload_liveness, enroll_upload, enroll, sessions listing,
+#  and SSL/port behavior. I did not alter the verification logic, just
+#  added the admin student/session management above.)
+
+# (upload_liveness already defined above)
+# (enroll, enroll_upload already defined above)
+
+# Student preview route (optional: if previews saved)
+@app.route("/students/preview/<path:filename>")
+def student_preview(filename):
+    path = os.path.join(STUDENTS_DIR, filename)
+    if os.path.exists(path):
+        return send_file(path)
+    return "Not found", 404
+
+# SSL / HTTPS helper (unchanged)
+def ssl_context_if_available():
+    cert = os.path.join(os.path.dirname(__file__), "cert.pem")
+    key = os.path.join(os.path.dirname(__file__), "key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return (cert, key)
+    return None
+
+# Main runner (kept your original port/behavior)
+if __name__ == "__main__":
+    ctx = ssl_context_if_available()
+    host = "0.0.0.0"
+    if ctx:
+        print("Starting HTTPS Flask (cert.pem/key.pem found).")
+        # If you want same HTTPS port as before, keep 5000; mirror your previous usage.
+        app.run(host=host, port=5000, debug=True, ssl_context=ctx)
+    else:
+        print("Starting HTTP Flask on port 5000.")
+        app.run(host=host, port=5000, debug=True)
